@@ -137,6 +137,69 @@ class ONNXInferenceEngine(BaseInferenceEngine):
                     )
                 )
 
+        # Case 1b: Raw YOLOv8/YOLO11 ONNX output shaped (1, 4 + num_classes, N)
+        elif len(primary_output.shape) == 3 and primary_output.shape[1] == 4 + len(classes):
+            preds = primary_output[0].T
+            boxes_cxcywh = preds[:, :4]
+            class_scores = preds[:, 4:]
+            class_ids = np.argmax(class_scores, axis=1)
+            scores = class_scores[np.arange(len(preds)), class_ids]
+
+            keep_mask = np.array([
+                classes[int(cid)].lower() != "clean" and float(sc) >= 0.20
+                for cid, sc in zip(class_ids, scores)
+            ])
+            if np.any(keep_mask):
+                f_boxes = boxes_cxcywh[keep_mask]
+                f_scores = scores[keep_mask]
+                f_cids = class_ids[keep_mask]
+
+                xyxy = np.empty_like(f_boxes)
+                xyxy[:, 0] = f_boxes[:, 0] - f_boxes[:, 2] / 2.0
+                xyxy[:, 1] = f_boxes[:, 1] - f_boxes[:, 3] / 2.0
+                xyxy[:, 2] = f_boxes[:, 0] + f_boxes[:, 2] / 2.0
+                xyxy[:, 3] = f_boxes[:, 1] + f_boxes[:, 3] / 2.0
+
+                for cid in np.unique(f_cids):
+                    cls_mask = np.where(f_cids == cid)[0]
+                    cls_boxes = xyxy[cls_mask]
+                    cls_scores = f_scores[cls_mask]
+                    order = cls_scores.argsort()[::-1]
+                    while order.size > 0:
+                        i = int(order[0])
+                        orig_idx = int(cls_mask[i])
+                        score = float(f_scores[orig_idx])
+                        label = classes[int(cid)]
+                        box_letterbox = (
+                            float(xyxy[orig_idx, 0]),
+                            float(xyxy[orig_idx, 1]),
+                            float(xyxy[orig_idx, 2]),
+                            float(xyxy[orig_idx, 3]),
+                        )
+                        orig_bbox = unletterbox_bbox(box_letterbox, transform_meta)
+                        area = max(0, (orig_bbox[2] - orig_bbox[0]) * (orig_bbox[3] - orig_bbox[1]))
+                        severity = "CRITICAL" if label in ("pinhole", "seam_defect", "rim_dent") else ("MAJOR" if score > 0.65 else "MINOR")
+                        predictions.append(
+                            DefectPrediction(
+                                label=label,
+                                confidence=round(score, 3),
+                                bbox=orig_bbox,
+                                area_pixels=area,
+                                severity=severity,
+                            )
+                        )
+                        if order.size == 1:
+                            break
+                        xx1 = np.maximum(cls_boxes[i, 0], cls_boxes[order[1:], 0])
+                        yy1 = np.maximum(cls_boxes[i, 1], cls_boxes[order[1:], 1])
+                        xx2 = np.minimum(cls_boxes[i, 2], cls_boxes[order[1:], 2])
+                        yy2 = np.minimum(cls_boxes[i, 3], cls_boxes[order[1:], 3])
+                        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+                        area_i = np.maximum(0.0, cls_boxes[i, 2] - cls_boxes[i, 0]) * np.maximum(0.0, cls_boxes[i, 3] - cls_boxes[i, 1])
+                        areas_other = np.maximum(0.0, cls_boxes[order[1:], 2] - cls_boxes[order[1:], 0]) * np.maximum(0.0, cls_boxes[order[1:], 3] - cls_boxes[order[1:], 1])
+                        iou = inter / (area_i + areas_other - inter + 1e-6)
+                        order = order[np.where(iou <= 0.45)[0] + 1]
+
         # Case 2: Multi-class logits or probabilities shaped (1, num_classes)
         elif len(primary_output.shape) == 2:
             scores = primary_output[0]

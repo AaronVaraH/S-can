@@ -67,7 +67,10 @@ manager = ConnectionManager()
 # ONNX Inference Engine & Neural Network Weights
 # ==============================================================================
 MODEL_PATH = PROJECT_ROOT / "models" / "active" / "can_detector.onnx"
+MANIFEST_PATH = PROJECT_ROOT / "models" / "active" / "manifest.json"
 DEFAULT_CLASSES = ["clean", "contamination", "dent", "pinhole", "rim_dent", "scratch"]
+CRITICAL_DEFECTS = {"pinhole", "rim_dent", "seam_defect", "corrosion"}
+SEVERITY_RANK = {"CRITICAL": 3, "MAJOR": 2, "MINOR": 1, "NONE": 0}
 
 CLASS_DISPLAY_MAPPING = {
     "clean": {
@@ -75,41 +78,69 @@ CLASS_DISPLAY_MAPPING = {
         "defect_type": "Superficie Conforme",
         "is_defect": False,
         "bbox": [0.25, 0.15, 0.50, 0.70]
+        "severity": "NONE",
+        "bbox": [0.25, 0.15, 0.50, 0.70],
     },
     "dent": {
         "class": "abollada",
         "defect_type": "Abolladura (Dent)",
         "is_defect": True,
         "bbox": [0.25, 0.28, 0.50, 0.44]
+        "severity": "MAJOR",
+        "bbox": [0.25, 0.28, 0.50, 0.44],
     },
     "rim_dent": {
         "class": "dañada",
         "defect_type": "Abolladura en Borde (Rim Dent)",
         "is_defect": True,
         "bbox": [0.22, 0.12, 0.56, 0.26]
+        "severity": "CRITICAL",
+        "bbox": [0.22, 0.12, 0.56, 0.26],
     },
     "scratch": {
         "class": "dañada",
         "defect_type": "Rayón Superficial (Scratch)",
         "is_defect": True,
         "bbox": [0.28, 0.32, 0.44, 0.36]
+        "severity": "MINOR",
+        "bbox": [0.28, 0.32, 0.44, 0.36],
     },
     "contamination": {
         "class": "defectuosa",
         "defect_type": "Contaminación / Mancha",
         "is_defect": True,
         "bbox": [0.26, 0.26, 0.48, 0.48]
+        "severity": "MAJOR",
+        "bbox": [0.26, 0.26, 0.48, 0.48],
     },
     "pinhole": {
         "class": "defectuosa",
         "defect_type": "Perforación (Pinhole)",
         "is_defect": True,
         "bbox": [0.35, 0.35, 0.30, 0.30]
+        "severity": "CRITICAL",
+        "bbox": [0.35, 0.35, 0.30, 0.30],
     },
 }
 
 onnx_session = None
 model_input_name = None
+model_manifest_cache: Optional[Dict[str, Any]] = None
+
+
+def get_model_manifest() -> Dict[str, Any]:
+    """Loads active model manifest if present."""
+    global model_manifest_cache
+    if model_manifest_cache is not None:
+        return model_manifest_cache
+    if MANIFEST_PATH.exists():
+        try:
+            model_manifest_cache = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            return model_manifest_cache
+        except Exception:
+            pass
+    model_manifest_cache = {}
+    return model_manifest_cache
 
 def get_onnx_session():
     """Lazy loads or returns the local ONNX inference session."""
@@ -138,6 +169,10 @@ def get_onnx_session():
 
 def preprocess_for_onnx(img: np.ndarray, target_size=(320, 320)) -> np.ndarray:
     """Resizes with letterbox padding and ImageNet normalization."""
+def preprocess_for_onnx(
+    img: np.ndarray, target_size: tuple = (320, 320)
+) -> tuple[np.ndarray, Dict[str, Any]]:
+    """Resizes with letterbox padding and ImageNet/0-1 normalization, returning transform metadata."""
     h, w = img.shape[:2]
     tw, th = target_size
     scale = min(tw / w, th / h)
@@ -151,17 +186,200 @@ def preprocess_for_onnx(img: np.ndarray, target_size=(320, 320)) -> np.ndarray:
     padded[top:top + nh, left:left + nw] = resized
 
     # BGR to RGB and normalize (ImageNet mean & std)
+    manifest = get_model_manifest()
+    preproc = manifest.get("preprocessing", {})
+    mean_vals = preproc.get("mean", [0.485, 0.456, 0.406])
+    std_vals = preproc.get("std", [0.229, 0.224, 0.225])
+
     rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     normalized = (rgb - mean) / std
+    if mean_vals and std_vals:
+        mean = np.array(mean_vals, dtype=np.float32)
+        std = np.array(std_vals, dtype=np.float32)
+        rgb = (rgb - mean) / std
 
     tensor = np.transpose(normalized, (2, 0, 1))
+    tensor = np.transpose(rgb, (2, 0, 1))
     tensor = np.expand_dims(tensor, axis=0)
     return tensor
+    meta = {
+        "orig_w": w,
+        "orig_h": h,
+        "target_w": tw,
+        "target_h": th,
+        "scale": scale,
+        "pad_left": left,
+        "pad_top": top,
+    }
+    return tensor, meta
+
+
+def _nms_boxes(boxes_xyxy: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> List[int]:
+    """Pure-NumPy Non-Maximum Suppression returning indices of kept boxes."""
+    if len(boxes_xyxy) == 0:
+        return []
+    x1 = boxes_xyxy[:, 0]
+    y1 = boxes_xyxy[:, 1]
+    x2 = boxes_xyxy[:, 2]
+    y2 = boxes_xyxy[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+
+    keep: List[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[order[1:]] - inter + 1e-6
+        iou = inter / union
+        inds = np.where(iou <= iou_threshold)[0]
+        order = order[inds + 1]
+    return keep
+
+
+def _unletterbox_norm_xywh(
+    x1: float, y1: float, x2: float, y2: float, meta: Dict[str, Any]
+) -> List[float]:
+    """Converts letterbox-space xyxy coordinates to normalized [x, y, w, h] in 0..1."""
+    tw = max(1, meta["target_w"])
+    th = max(1, meta["target_h"])
+    # Handle models that emit normalized 0..1 coords instead of pixel coords
+    if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5:
+        x1, x2 = x1 * tw, x2 * tw
+        y1, y2 = y1 * th, y2 * th
+
+    scale = max(meta["scale"], 1e-6)
+    ox1 = max(0.0, (x1 - meta["pad_left"]) / scale)
+    oy1 = max(0.0, (y1 - meta["pad_top"]) / scale)
+    ox2 = min(float(meta["orig_w"]), (x2 - meta["pad_left"]) / scale)
+    oy2 = min(float(meta["orig_h"]), (y2 - meta["pad_top"]) / scale)
+
+    nx = round(ox1 / max(1, meta["orig_w"]), 4)
+    ny = round(oy1 / max(1, meta["orig_h"]), 4)
+    nw = round(max(0.0, ox2 - ox1) / max(1, meta["orig_w"]), 4)
+    nh = round(max(0.0, oy2 - oy1) / max(1, meta["orig_h"]), 4)
+    return [nx, ny, nw, nh]
+
+
+def _make_detection_item(raw_class: str, score: float, bbox_xywh: List[float], idx: int) -> Dict[str, Any]:
+    """Formats a single localized defect detection for API/WebSocket consumers."""
+    meta = CLASS_DISPLAY_MAPPING.get(
+        raw_class,
+        {
+            "class": "dañada",
+            "defect_type": f"Defecto ({raw_class})",
+            "is_defect": True,
+            "severity": "CRITICAL" if raw_class in CRITICAL_DEFECTS else "MAJOR",
+        },
+    )
+    return {
+        "id": idx,
+        "rawClass": raw_class,
+        "class": meta["class"],
+        "defectType": meta["defect_type"],
+        "confidence": round(float(score), 4),
+        "severity": meta.get("severity", "MAJOR"),
+        "bbox": bbox_xywh,
+    }
+
+
+def decode_model_outputs(
+    primary_output: np.ndarray,
+    transform_meta: Dict[str, Any],
+    classes: List[str],
+    thresholds: Optional[Dict[str, float]] = None,
+    default_conf: float = 0.30,
+    iou_threshold: float = 0.45,
+) -> List[Dict[str, Any]]:
+    """Decodes ONNX detector (1,N,6) / (1,4+C,N) or classifier (1,C) outputs into detections."""
+    thresh_map = thresholds or {}
+    detections: List[Dict[str, Any]] = []
+
+    # Case 1: Post-NMS detector output shaped (1, N, 6) -> [x1, y1, x2, y2, score, class_id]
+    if primary_output.ndim == 3 and primary_output.shape[2] >= 6:
+        for det in primary_output[0]:
+            score = float(det[4])
+            class_id = int(det[5])
+            raw_class = classes[class_id] if class_id < len(classes) else f"defect_{class_id}"
+            if raw_class.lower() == "clean":
+                continue
+            min_conf = float(thresh_map.get(raw_class, default_conf))
+            if score < min_conf:
+                continue
+            bbox = _unletterbox_norm_xywh(float(det[0]), float(det[1]), float(det[2]), float(det[3]), transform_meta)
+            detections.append(_make_detection_item(raw_class, score, bbox, len(detections) + 1))
+
+    # Case 2: Raw Ultralytics YOLOv8/YOLO11 ONNX output shaped (1, 4 + num_classes, num_anchors)
+    elif primary_output.ndim == 3 and primary_output.shape[1] == 4 + len(classes):
+        preds = primary_output[0].T  # (num_anchors, 4 + num_classes)
+        boxes_cxcywh = preds[:, :4]
+        class_scores = preds[:, 4:]
+        class_ids = np.argmax(class_scores, axis=1)
+        scores = class_scores[np.arange(len(preds)), class_ids]
+
+        keep_mask = np.array([
+            classes[int(cid)].lower() != "clean" and float(sc) >= float(thresh_map.get(classes[int(cid)], default_conf))
+            for cid, sc in zip(class_ids, scores)
+        ])
+        if np.any(keep_mask):
+            f_boxes = boxes_cxcywh[keep_mask]
+            f_scores = scores[keep_mask]
+            f_cids = class_ids[keep_mask]
+
+            xyxy = np.empty_like(f_boxes)
+            xyxy[:, 0] = f_boxes[:, 0] - f_boxes[:, 2] / 2.0
+            xyxy[:, 1] = f_boxes[:, 1] - f_boxes[:, 3] / 2.0
+            xyxy[:, 2] = f_boxes[:, 0] + f_boxes[:, 2] / 2.0
+            xyxy[:, 3] = f_boxes[:, 1] + f_boxes[:, 3] / 2.0
+
+            # Per-class NMS so overlapping defects of different classes (e.g. dent + pinhole) both survive
+            kept_indices: List[int] = []
+            for cid in np.unique(f_cids):
+                cls_mask = np.where(f_cids == cid)[0]
+                cls_keep = _nms_boxes(xyxy[cls_mask], f_scores[cls_mask], iou_threshold=iou_threshold)
+                kept_indices.extend(int(cls_mask[k]) for k in cls_keep)
+
+            kept_indices.sort(key=lambda idx: float(f_scores[idx]), reverse=True)
+            for idx in kept_indices:
+                raw_class = classes[int(f_cids[idx])]
+                bbox = _unletterbox_norm_xywh(
+                    float(xyxy[idx, 0]), float(xyxy[idx, 1]),
+                    float(xyxy[idx, 2]), float(xyxy[idx, 3]),
+                    transform_meta,
+                )
+                detections.append(_make_detection_item(raw_class, float(f_scores[idx]), bbox, len(detections) + 1))
+
+    # Case 3: Legacy single-image classifier logits shaped (1, num_classes)
+    elif primary_output.ndim == 2:
+        logits = primary_output[0]
+        exp_logits = np.exp(logits - np.max(logits))
+        probs = exp_logits / np.sum(exp_logits) if np.sum(exp_logits) > 0 else logits
+        clean_idx = classes.index("clean") if "clean" in classes else 0
+        clean_score = float(probs[clean_idx]) if clean_idx < len(probs) else 0.0
+
+        defect_scores = {
+            c: float(probs[i]) for i, c in enumerate(classes) if c.lower() != "clean" and i < len(probs)
+        }
+        if defect_scores:
+            top_class, top_score = max(defect_scores.items(), key=lambda x: x[1])
+            if top_score >= 0.35 or top_score > clean_score:
+                static_bbox = CLASS_DISPLAY_MAPPING.get(top_class, {}).get("bbox", [0.25, 0.20, 0.50, 0.60])
+                detections.append(_make_detection_item(top_class, top_score, static_bbox, 1))
+
+    return detections
+
 
 def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
     """Executes local ONNX inference on a numpy frame and applies decision thresholds."""
+    """Executes local ONNX inference on a numpy frame and returns multi-defect predictions."""
     session = get_onnx_session()
     if session is None or img is None or img.size == 0:
         return {
@@ -172,24 +390,67 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
             "latency_ms": 1.0,
             "bbox": [0.25, 0.15, 0.50, 0.70],
             "is_defect": False
+            "is_defect": False,
+            "detections": [],
+            "defect_count": 0,
         }
+
+    manifest = get_model_manifest()
+    target_size = tuple(manifest.get("preprocessing", {}).get("target_size", [320, 320]))
+    classes = manifest.get("classes", DEFAULT_CLASSES)
+    thresholds = manifest.get("thresholds", {})
 
     t0 = time.perf_counter()
     tensor = preprocess_for_onnx(img)
+    tensor, transform_meta = preprocess_for_onnx(img, target_size=target_size)
     outputs = session.run(None, {model_input_name: tensor})
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     logits = outputs[0][0]
     exp_logits = np.exp(logits - np.max(logits))
     probs = exp_logits / np.sum(exp_logits) if np.sum(exp_logits) > 0 else logits
+    detections = decode_model_outputs(
+        outputs[0],
+        transform_meta=transform_meta,
+        classes=classes,
+        thresholds=thresholds,
+    )
 
     defect_scores = {c: float(probs[i]) for i, c in enumerate(DEFAULT_CLASSES) if c != "clean"}
     clean_score = float(probs[0])
     top_defect_class, top_defect_score = max(defect_scores.items(), key=lambda x: x[1])
+    if detections:
+        # Rank primary defect by severity first, then confidence
+        primary = max(
+            detections,
+            key=lambda d: (SEVERITY_RANK.get(d.get("severity", "MAJOR"), 1), d["confidence"]),
+        )
+        return {
+            "class": primary["class"],
+            "raw_class": primary["rawClass"],
+            "confidence": primary["confidence"],
+            "defect_type": primary["defectType"],
+            "latency_ms": latency_ms,
+            "bbox": primary["bbox"],
+            "is_defect": True,
+            "detections": detections,
+            "defect_count": len(detections),
+        }
 
     # Defect decision rule:
     # A defect is confirmed if top defect >= 0.35 OR top defect exceeds clean score
     is_defect = (top_defect_score >= 0.35) or (top_defect_score > clean_score)
+    return {
+        "class": "intacta",
+        "raw_class": "clean",
+        "confidence": 0.95,
+        "defect_type": "Superficie Conforme",
+        "latency_ms": latency_ms,
+        "bbox": [0.25, 0.15, 0.50, 0.70],
+        "is_defect": False,
+        "detections": [],
+        "defect_count": 0,
+    }
 
     if is_defect:
         meta = CLASS_DISPLAY_MAPPING.get(top_defect_class, {
@@ -207,6 +468,8 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
         confidence = clean_score
         bbox = [0.25, 0.15, 0.50, 0.70]
 
+def _build_detection_payload(pred: Dict[str, Any]) -> Dict[str, Any]:
+    """Builds the unified WebSocket/REST detection payload supporting multi-defect lists."""
     return {
         "class": display_class,
         "raw_class": top_defect_class if is_defect else "clean",
@@ -215,6 +478,17 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
         "latency_ms": latency_ms,
         "bbox": bbox,
         "is_defect": is_defect,
+        "id": int(time.time() * 1000) % 10000,
+        "time": time.strftime("%H:%M:%S"),
+        "class": pred["class"],
+        "rawClass": pred.get("raw_class", pred["class"]),
+        "confidence": pred["confidence"],
+        "defectType": pred["defect_type"],
+        "latency": pred["latency_ms"],
+        "bbox": pred["bbox"],
+        "isDefect": pred.get("is_defect", pred["class"] != "intacta"),
+        "detections": pred.get("detections", []),
+        "defectCount": pred.get("defect_count", len(pred.get("detections", []))),
     }
 
 # ==============================================================================
@@ -386,6 +660,7 @@ async def background_inspector_task():
                                 "latency": pred["latency_ms"],
                                 "bbox": pred["bbox"]
                             }
+                            "payload": _build_detection_payload(pred),
                         })
         except Exception:
             pass
@@ -463,10 +738,15 @@ async def websocket_telemetry(websocket: WebSocket):
                     else:
                         pred = {
                             "class": "intacta",
+                            "raw_class": "clean",
                             "confidence": 0.50,
                             "defect_type": "Superficie Conforme",
                             "latency_ms": 1.0,
                             "bbox": [0.25, 0.15, 0.50, 0.70]
+                            "bbox": [0.25, 0.15, 0.50, 0.70],
+                            "is_defect": False,
+                            "detections": [],
+                            "defect_count": 0,
                         }
 
                     # Difundir evento de detección con el modelo ONNX real
@@ -481,6 +761,7 @@ async def websocket_telemetry(websocket: WebSocket):
                             "latency": pred["latency_ms"],
                             "bbox": pred["bbox"]
                         }
+                        "payload": _build_detection_payload(pred),
                     })
             except Exception:
                 pass
@@ -503,12 +784,18 @@ async def predict_frame(file: UploadFile = File(...)):
     else:
         pred = {
             "class": "intacta",
+            "raw_class": "clean",
             "confidence": 0.50,
             "defect_type": "Error al leer imagen",
             "latency_ms": 1.0,
             "bbox": [0.25, 0.15, 0.50, 0.70]
+            "bbox": [0.25, 0.15, 0.50, 0.70],
+            "is_defect": False,
+            "detections": [],
+            "defect_count": 0,
         }
 
+    payload = _build_detection_payload(pred)
     result = {
         "filename": file.filename,
         "prediction": pred["class"],
@@ -516,6 +803,9 @@ async def predict_frame(file: UploadFile = File(...)):
         "defect_type": pred["defect_type"],
         "latency_ms": pred["latency_ms"],
         "bbox": pred["bbox"]
+        "bbox": pred["bbox"],
+        "detections": pred.get("detections", []),
+        "defect_count": pred.get("defect_count", 0),
     }
 
     # Difundir evento de detección a los dashboards conectados
@@ -530,6 +820,7 @@ async def predict_frame(file: UploadFile = File(...)):
             "latency": result["latency_ms"],
             "bbox": result["bbox"]
         }
+        "payload": payload,
     })
     return result
 

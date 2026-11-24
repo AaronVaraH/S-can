@@ -26,6 +26,7 @@ export default function VideoFeed({
   const [showBbox, setShowBbox] = useState(true)
   const [streamError, setStreamError] = useState(false)
   const [selectedDetection, setSelectedDetection] = useState(null)
+  const [hoveredDefectId, setHoveredDefectId] = useState(null)
   const [triggerFlash, setTriggerFlash] = useState(false)
   const containerRef = useRef(null)
 
@@ -48,6 +49,23 @@ export default function VideoFeed({
     !!activeSample &&
     activeSample.class !== 'intacta' &&
     activeSample.class !== 'clean'
+
+  const activeDetections = activeSample
+    ? activeSample.detections && activeSample.detections.length > 0
+      ? activeSample.detections
+      : activeSample.bbox
+      ? [
+          {
+            id: 1,
+            class: activeSample.class,
+            defectType: activeSample.defectType,
+            confidence: activeSample.confidence,
+            severity: isDefect ? 'MAJOR' : 'NONE',
+            bbox: activeSample.bbox
+          }
+        ]
+      : []
+    : []
 
   return (
     <div className="flex-1 w-full h-full flex flex-col lg:flex-row gap-3 min-h-0 overflow-hidden select-none">
@@ -158,6 +176,35 @@ export default function VideoFeed({
                         {/* Technical Class Badge */}
                         <div
                           className={`absolute -top-7 left-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold text-white uppercase tracking-wider flex items-center gap-1.5 shadow-md ${isDefect ? 'bg-rose-600' : 'bg-emerald-600'
+                    {/* Dynamic Multi-Defect Bounding Box Overlays */}
+                    {showBbox &&
+                      activeDetections.map((det, idx) => {
+                        if (!det.bbox) return null
+                        const detIsDefect =
+                          det.class !== 'intacta' && det.class !== 'clean'
+                        const isCritical = det.severity === 'CRITICAL'
+                        const detKey = det.id ?? idx + 1
+                        const isHighlighted =
+                          hoveredDefectId === null || hoveredDefectId === detKey
+                        const nearTopEdge = det.bbox[1] < 0.08
+
+                        const borderStyle = !detIsDefect
+                          ? 'border-emerald-500 shadow-[0_0_16px_rgba(16,185,129,0.3)]'
+                          : isCritical
+                          ? 'border-rose-500 shadow-[0_0_16px_rgba(244,63,94,0.35)]'
+                          : 'border-amber-400 shadow-[0_0_16px_rgba(251,191,36,0.3)]'
+
+                        const badgeBg = !detIsDefect
+                          ? 'bg-emerald-600'
+                          : isCritical
+                          ? 'bg-rose-600'
+                          : 'bg-amber-600'
+
+                        return (
+                          <div
+                            key={detKey}
+                            className={`absolute z-20 pointer-events-none border-2 transition-all duration-200 rounded-sm ${borderStyle} ${
+                              isHighlighted ? 'opacity-100' : 'opacity-30'
                             }`}
                         >
                           <span>{lastPrediction.class}</span>
@@ -165,6 +212,28 @@ export default function VideoFeed({
                         </div>
                       </div>
                     )}
+                            style={{
+                              left: `${det.bbox[0] * 100}%`,
+                              top: `${det.bbox[1] * 100}%`,
+                              width: `${det.bbox[2] * 100}%`,
+                              height: `${det.bbox[3] * 100}%`
+                            }}
+                          >
+                            {/* Technical Class Badge */}
+                            <div
+                              className={`absolute ${
+                                nearTopEdge ? 'top-1' : '-top-7'
+                              } left-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold text-white uppercase tracking-wider flex items-center gap-1.5 shadow-md whitespace-nowrap ${badgeBg}`}
+                            >
+                              {activeDetections.length > 1 && (
+                                <span className="opacity-80">#{idx + 1}</span>
+                              )}
+                              <span>{det.defectType || det.class}</span>
+                              <span>{(det.confidence * 100).toFixed(1)}%</span>
+                            </div>
+                          </div>
+                        )
+                      })}
                 </div>
 
                 {/* Viewport Bottom Status Bar */}
@@ -258,6 +327,43 @@ export default function VideoFeed({
                       />
                     </div>
 
+                    {/* Multi-Defect Breakdown List (when > 1 defect on same face) */}
+                    {isDefect && activeDetections.length > 1 && (
+                      <div className="mt-2.5 pt-2 border-t border-current/10 space-y-1">
+                        <div className="text-[10px] font-mono uppercase tracking-wider opacity-75">
+                          {activeDetections.length} defectos en esta cara:
+                        </div>
+                        <div className="space-y-1 max-h-24 overflow-y-auto pr-0.5">
+                          {activeDetections.map((det, idx) => {
+                            const detKey = det.id ?? idx + 1
+                            const isCrit = det.severity === 'CRITICAL'
+                            return (
+                              <div
+                                key={detKey}
+                                onMouseEnter={() => setHoveredDefectId(detKey)}
+                                onMouseLeave={() => setHoveredDefectId(null)}
+                                className="flex items-center justify-between text-[11px] font-mono px-2 py-1 rounded-lg bg-black/10 dark:bg-black/25 hover:bg-black/20 dark:hover:bg-black/40 cursor-pointer transition"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      isCrit ? 'bg-rose-500' : 'bg-amber-400'
+                                    }`}
+                                  />
+                                  <span className="truncate">
+                                    #{idx + 1} {det.defectType || det.class}
+                                  </span>
+                                </div>
+                                <span className="font-bold ml-2 shrink-0">
+                                  {(det.confidence * 100).toFixed(0)}%
+                                </span>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="mt-2.5 pt-2 border-t border-current/10 flex items-center justify-between text-[10px] font-mono opacity-80">
                       <span>Latencia: {activeSample.latency || modelLatencyMs || 22} ms</span>
                       <span>Hora: {activeSample.time}</span>
@@ -309,8 +415,14 @@ export default function VideoFeed({
                             />
                             <span className="font-semibold text-skin-primary">#{item.id}</span>
                             <span className="text-[11px] text-skin-secondary truncate max-w-[110px]">
+                            <span className="text-[11px] text-skin-secondary truncate max-w-[100px]">
                               {item.defectType || (itemIsDefect ? 'Rechazo' : 'OK')}
                             </span>
+                            {item.detections && item.detections.length > 1 && (
+                              <span className="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                                +{item.detections.length - 1}
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex items-center space-x-2">
