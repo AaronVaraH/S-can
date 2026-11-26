@@ -11,8 +11,9 @@ import json
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import cv2
 import numpy as np
@@ -26,10 +27,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    get_onnx_session()
+    task = asyncio.create_task(background_inspector_task())
+    try:
+        yield
+    finally:
+        task.cancel()
+
 app = FastAPI(
     title="S-can Pi Backend API",
     description="API de lectura de cámara e inferencia en vivo",
-    version="0.3.0"
+    version="0.3.0",
+    lifespan=lifespan,
 )
 
 # Permitir conexiones desde la laptop / dashboard web
@@ -77,7 +88,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "intacta",
         "defect_type": "Superficie Conforme",
         "is_defect": False,
-        "bbox": [0.25, 0.15, 0.50, 0.70]
         "severity": "NONE",
         "bbox": [0.25, 0.15, 0.50, 0.70],
     },
@@ -85,7 +95,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "abollada",
         "defect_type": "Abolladura (Dent)",
         "is_defect": True,
-        "bbox": [0.25, 0.28, 0.50, 0.44]
         "severity": "MAJOR",
         "bbox": [0.25, 0.28, 0.50, 0.44],
     },
@@ -93,7 +102,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "dañada",
         "defect_type": "Abolladura en Borde (Rim Dent)",
         "is_defect": True,
-        "bbox": [0.22, 0.12, 0.56, 0.26]
         "severity": "CRITICAL",
         "bbox": [0.22, 0.12, 0.56, 0.26],
     },
@@ -101,7 +109,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "dañada",
         "defect_type": "Rayón Superficial (Scratch)",
         "is_defect": True,
-        "bbox": [0.28, 0.32, 0.44, 0.36]
         "severity": "MINOR",
         "bbox": [0.28, 0.32, 0.44, 0.36],
     },
@@ -109,7 +116,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "defectuosa",
         "defect_type": "Contaminación / Mancha",
         "is_defect": True,
-        "bbox": [0.26, 0.26, 0.48, 0.48]
         "severity": "MAJOR",
         "bbox": [0.26, 0.26, 0.48, 0.48],
     },
@@ -117,7 +123,6 @@ CLASS_DISPLAY_MAPPING = {
         "class": "defectuosa",
         "defect_type": "Perforación (Pinhole)",
         "is_defect": True,
-        "bbox": [0.35, 0.35, 0.30, 0.30]
         "severity": "CRITICAL",
         "bbox": [0.35, 0.35, 0.30, 0.30],
     },
@@ -167,8 +172,6 @@ def get_onnx_session():
         print(f"[ERROR] Failed to initialize ONNX session: {e}")
         return None
 
-def preprocess_for_onnx(img: np.ndarray, target_size=(320, 320)) -> np.ndarray:
-    """Resizes with letterbox padding and ImageNet normalization."""
 def preprocess_for_onnx(
     img: np.ndarray, target_size: tuple = (320, 320)
 ) -> tuple[np.ndarray, Dict[str, Any]]:
@@ -192,18 +195,13 @@ def preprocess_for_onnx(
     std_vals = preproc.get("std", [0.229, 0.224, 0.225])
 
     rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    normalized = (rgb - mean) / std
     if mean_vals and std_vals:
         mean = np.array(mean_vals, dtype=np.float32)
         std = np.array(std_vals, dtype=np.float32)
         rgb = (rgb - mean) / std
 
-    tensor = np.transpose(normalized, (2, 0, 1))
     tensor = np.transpose(rgb, (2, 0, 1))
     tensor = np.expand_dims(tensor, axis=0)
-    return tensor
     meta = {
         "orig_w": w,
         "orig_h": h,
@@ -370,7 +368,8 @@ def decode_model_outputs(
         }
         if defect_scores:
             top_class, top_score = max(defect_scores.items(), key=lambda x: x[1])
-            if top_score >= 0.35 or top_score > clean_score:
+            defect_threshold = float(thresh_map.get(top_class, 0.70))
+            if top_score >= defect_threshold and top_score > clean_score:
                 static_bbox = CLASS_DISPLAY_MAPPING.get(top_class, {}).get("bbox", [0.25, 0.20, 0.50, 0.60])
                 detections.append(_make_detection_item(top_class, top_score, static_bbox, 1))
 
@@ -378,7 +377,6 @@ def decode_model_outputs(
 
 
 def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
-    """Executes local ONNX inference on a numpy frame and applies decision thresholds."""
     """Executes local ONNX inference on a numpy frame and returns multi-defect predictions."""
     session = get_onnx_session()
     if session is None or img is None or img.size == 0:
@@ -389,7 +387,6 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
             "defect_type": "Modelo en inicialización",
             "latency_ms": 1.0,
             "bbox": [0.25, 0.15, 0.50, 0.70],
-            "is_defect": False
             "is_defect": False,
             "detections": [],
             "defect_count": 0,
@@ -401,24 +398,17 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
     thresholds = manifest.get("thresholds", {})
 
     t0 = time.perf_counter()
-    tensor = preprocess_for_onnx(img)
     tensor, transform_meta = preprocess_for_onnx(img, target_size=target_size)
     outputs = session.run(None, {model_input_name: tensor})
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    logits = outputs[0][0]
-    exp_logits = np.exp(logits - np.max(logits))
-    probs = exp_logits / np.sum(exp_logits) if np.sum(exp_logits) > 0 else logits
     detections = decode_model_outputs(
-        outputs[0],
+        cast(np.ndarray, outputs[0]),
         transform_meta=transform_meta,
         classes=classes,
         thresholds=thresholds,
     )
 
-    defect_scores = {c: float(probs[i]) for i, c in enumerate(DEFAULT_CLASSES) if c != "clean"}
-    clean_score = float(probs[0])
-    top_defect_class, top_defect_score = max(defect_scores.items(), key=lambda x: x[1])
     if detections:
         # Rank primary defect by severity first, then confidence
         primary = max(
@@ -437,9 +427,6 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
             "defect_count": len(detections),
         }
 
-    # Defect decision rule:
-    # A defect is confirmed if top defect >= 0.35 OR top defect exceeds clean score
-    is_defect = (top_defect_score >= 0.35) or (top_defect_score > clean_score)
     return {
         "class": "intacta",
         "raw_class": "clean",
@@ -452,39 +439,17 @@ def run_model_inference(img: np.ndarray) -> Dict[str, Any]:
         "defect_count": 0,
     }
 
-    if is_defect:
-        meta = CLASS_DISPLAY_MAPPING.get(top_defect_class, {
-            "class": "dañada",
-            "defect_type": f"Defecto ({top_defect_class})",
-            "bbox": [0.25, 0.20, 0.50, 0.60]
-        })
-        display_class = meta["class"]
-        defect_type = meta["defect_type"]
-        confidence = top_defect_score
-        bbox = meta.get("bbox", [0.25, 0.20, 0.50, 0.60])
-    else:
-        display_class = "intacta"
-        defect_type = "Superficie Conforme"
-        confidence = clean_score
-        bbox = [0.25, 0.15, 0.50, 0.70]
 
 def _build_detection_payload(pred: Dict[str, Any]) -> Dict[str, Any]:
     """Builds the unified WebSocket/REST detection payload supporting multi-defect lists."""
     return {
-        "class": display_class,
-        "raw_class": top_defect_class if is_defect else "clean",
-        "confidence": round(confidence, 4),
-        "defect_type": defect_type,
-        "latency_ms": latency_ms,
-        "bbox": bbox,
-        "is_defect": is_defect,
         "id": int(time.time() * 1000) % 10000,
         "time": time.strftime("%H:%M:%S"),
         "class": pred["class"],
         "rawClass": pred.get("raw_class", pred["class"]),
         "confidence": pred["confidence"],
-        "defectType": pred["defect_type"],
-        "latency": pred["latency_ms"],
+        "defectType": pred.get("defect_type", pred.get("defectType", "")),
+        "latency": pred.get("latency_ms", pred.get("latency", 0)),
         "bbox": pred["bbox"],
         "isDefect": pred.get("is_defect", pred["class"] != "intacta"),
         "detections": pred.get("detections", []),
@@ -496,11 +461,12 @@ def _build_detection_payload(pred: Dict[str, Any]) -> Dict[str, Any]:
 # ==============================================================================
 camera_device = None
 camera_type = "uninitialized"
+camera_index = int(os.environ.get("CAMERA_INDEX", os.environ.get("CAM_INDEX", "-1")))
 latest_raw_frame: Optional[np.ndarray] = None
 
 def get_camera_source():
     """Initializes and returns the best available camera."""
-    global camera_device, camera_type
+    global camera_device, camera_type, camera_index
     if camera_device is not None:
         return camera_device
 
@@ -519,18 +485,37 @@ def get_camera_source():
         pass
 
     # 2. Try OpenCV (USB Camera / V4L2)
-    try:
-        cap = cv2.VideoCapture(0)
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            camera_device = cap
-            camera_type = "opencv"
-            return camera_device
-        else:
-            cap.release()
-    except Exception:
-        pass
+    # Check explicitly configured index first, then USB webcam index (1), then integrated webcam (0), then 2
+    candidate_indices = []
+    if camera_index >= 0:
+        candidate_indices.append(camera_index)
+    for idx in [1, 0, 2]:
+        if idx not in candidate_indices:
+            candidate_indices.append(idx)
+
+    for idx in candidate_indices:
+        try:
+            backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+            cap = cv2.VideoCapture(idx, backend)
+            if not cap.isOpened() and backend != cv2.CAP_ANY:
+                cap = cv2.VideoCapture(idx)
+
+            if cap.isOpened():
+                ret, test_frame = cap.read()
+                if ret and test_frame is not None:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                    camera_device = cap
+                    camera_type = f"opencv (index {idx})"
+                    camera_index = idx
+                    print(f"[OK] Camera connected successfully on index {idx}")
+                    return camera_device
+                else:
+                    cap.release()
+            else:
+                cap.release()
+        except Exception:
+            pass
 
     camera_type = "standby"
     return None
@@ -542,7 +527,7 @@ def get_camera_frame_bytes() -> bytes:
     frame = None
 
     # Capture from Picamera2
-    if camera_type == "picamera2" and cam is not None:
+    if cam is not None and hasattr(cam, "capture_frame"):
         try:
             rgb, _ = cam.capture_frame()
             if rgb is not None:
@@ -551,7 +536,7 @@ def get_camera_frame_bytes() -> bytes:
             pass
 
     # Capture from OpenCV
-    elif camera_type == "opencv" and cam is not None:
+    elif cam is not None and hasattr(cam, "read"):
         try:
             ret, cv_frame = cam.read()
             if ret and cv_frame is not None:
@@ -605,7 +590,7 @@ def get_hardware_telemetry() -> Dict[str, Any]:
     cpu_temp = 45.0
     ram_usage = "--"
     try:
-        import psutil
+        import psutil  # type: ignore[import-untyped]
         cpu_usage = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         ram_usage = f"{mem.used / (1024**3):.1f} / {mem.total / (1024**3):.1f} GB"
@@ -643,37 +628,27 @@ async def background_inspector_task():
                         "payload": get_hardware_telemetry()
                     })
 
-                # 2. Automated defect inspection if a can is present in front of camera
-                if latest_raw_frame is not None and camera_type in ("picamera2", "opencv"):
-                    gray = cv2.cvtColor(latest_raw_frame, cv2.COLOR_BGR2GRAY)
-                    std_dev = float(np.std(gray) / 255.0)
-                    if std_dev >= 0.12:  # Foreground can detected
+                # 2. Automated defect inspection on live camera frame
+                # If frame is not available yet, fetch it directly
+                if latest_raw_frame is None:
+                    get_camera_frame_bytes()
+
+                is_live_cam = "picamera2" in camera_type or "opencv" in camera_type
+                if latest_raw_frame is not None and is_live_cam:
+                    # Verify frame is non-empty and has content
+                    if latest_raw_frame.size > 0 and float(np.std(latest_raw_frame)) > 5.0:
                         pred = await asyncio.to_thread(run_model_inference, latest_raw_frame)
                         await manager.broadcast({
                             "type": "detection",
-                            "payload": {
-                                "id": int(time.time() * 1000) % 10000,
-                                "time": time.strftime("%H:%M:%S"),
-                                "class": pred["class"],
-                                "confidence": pred["confidence"],
-                                "defectType": pred["defect_type"],
-                                "latency": pred["latency_ms"],
-                                "bbox": pred["bbox"]
-                            }
                             "payload": _build_detection_payload(pred),
                         })
-        except Exception:
+        except Exception as e:
             pass
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(1.5)
 
 # ==============================================================================
 # Endpoints
 # ==============================================================================
-@app.on_event("startup")
-async def startup_event():
-    get_onnx_session()
-    asyncio.create_task(background_inspector_task())
-
 @app.get("/")
 def read_root():
     return {
@@ -700,11 +675,33 @@ async def video_feed():
 @app.get("/camera/status")
 def camera_status():
     cam = get_camera_source()
-    connected = cam is not None and camera_type in ("picamera2", "opencv")
+    connected = cam is not None and ("picamera2" in camera_type or "opencv" in camera_type)
     return {
         "camera_connected": connected,
         "adapter": camera_type,
+        "camera_index": camera_index,
         "message": f"Camara activa ({camera_type})" if connected else "Buscando camara o en modo espera"
+    }
+
+@app.get("/camera/switch")
+@app.post("/camera/switch")
+def switch_camera(index: int = 1):
+    """Switch active camera to a different USB or integrated webcam index."""
+    global camera_device, camera_type, camera_index
+    if camera_device is not None:
+        try:
+            camera_device.release()
+        except Exception:
+            pass
+        camera_device = None
+    camera_index = index
+    cam = get_camera_source()
+    connected = cam is not None and "opencv" in camera_type
+    return {
+        "success": connected,
+        "camera_index": camera_index,
+        "camera_type": camera_type,
+        "message": f"Cámara cambiada al índice {index}" if connected else f"No se pudo conectar a la cámara en el índice {index}"
     }
 
 @app.websocket("/ws/telemetry")
@@ -742,7 +739,6 @@ async def websocket_telemetry(websocket: WebSocket):
                             "confidence": 0.50,
                             "defect_type": "Superficie Conforme",
                             "latency_ms": 1.0,
-                            "bbox": [0.25, 0.15, 0.50, 0.70]
                             "bbox": [0.25, 0.15, 0.50, 0.70],
                             "is_defect": False,
                             "detections": [],
@@ -752,15 +748,6 @@ async def websocket_telemetry(websocket: WebSocket):
                     # Difundir evento de detección con el modelo ONNX real
                     await manager.broadcast({
                         "type": "detection",
-                        "payload": {
-                            "id": int(time.time() * 1000) % 10000,
-                            "time": time.strftime("%H:%M:%S"),
-                            "class": pred["class"],
-                            "confidence": pred["confidence"],
-                            "defectType": pred["defect_type"],
-                            "latency": pred["latency_ms"],
-                            "bbox": pred["bbox"]
-                        }
                         "payload": _build_detection_payload(pred),
                     })
             except Exception:
@@ -788,7 +775,6 @@ async def predict_frame(file: UploadFile = File(...)):
             "confidence": 0.50,
             "defect_type": "Error al leer imagen",
             "latency_ms": 1.0,
-            "bbox": [0.25, 0.15, 0.50, 0.70]
             "bbox": [0.25, 0.15, 0.50, 0.70],
             "is_defect": False,
             "detections": [],
@@ -802,7 +788,6 @@ async def predict_frame(file: UploadFile = File(...)):
         "confidence": pred["confidence"],
         "defect_type": pred["defect_type"],
         "latency_ms": pred["latency_ms"],
-        "bbox": pred["bbox"]
         "bbox": pred["bbox"],
         "detections": pred.get("detections", []),
         "defect_count": pred.get("defect_count", 0),
@@ -811,15 +796,6 @@ async def predict_frame(file: UploadFile = File(...)):
     # Difundir evento de detección a los dashboards conectados
     await manager.broadcast({
         "type": "detection",
-        "payload": {
-            "id": int(time.time() * 1000) % 10000,
-            "time": time.strftime("%H:%M:%S"),
-            "class": result["prediction"],
-            "confidence": result["confidence"],
-            "defectType": result["defect_type"],
-            "latency": result["latency_ms"],
-            "bbox": result["bbox"]
-        }
         "payload": payload,
     })
     return result

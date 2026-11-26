@@ -17,18 +17,39 @@ import {
 } from 'lucide-react'
 
 export default function VideoFeed({
+  backendUrl,
   streamUrl,
   isConnected,
   lastPrediction,
   modelLatencyMs = 0,
-  recentDetections = []
+  recentDetections = [],
+  onTrigger
 }) {
   const [showBbox, setShowBbox] = useState(true)
   const [streamError, setStreamError] = useState(false)
   const [selectedDetection, setSelectedDetection] = useState(null)
   const [hoveredDefectId, setHoveredDefectId] = useState(null)
   const [triggerFlash, setTriggerFlash] = useState(false)
+  const [currentCameraIndex, setCurrentCameraIndex] = useState(1)
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState(false)
   const containerRef = useRef(null)
+
+  const handleSwitchCamera = async () => {
+    if (!backendUrl) return
+    setIsSwitchingCamera(true)
+    const nextIndex = currentCameraIndex === 1 ? 0 : 1
+    try {
+      const res = await fetch(`${backendUrl}/camera/switch?index=${nextIndex}`)
+      const data = await res.json()
+      if (data.success) {
+        setCurrentCameraIndex(nextIndex)
+      }
+    } catch (e) {
+      console.error('Failed to switch camera:', e)
+    } finally {
+      setIsSwitchingCamera(false)
+    }
+  }
 
   // Reset stream error on streamUrl or connection change
   useEffect(() => {
@@ -93,6 +114,17 @@ export default function VideoFeed({
           </div>
 
           <div className="flex items-center space-x-2">
+            {/* Toggle Camera (USB vs Integrated) */}
+            <button
+              onClick={handleSwitchCamera}
+              disabled={isSwitchingCamera}
+              title="Alternar entre Cámara USB (Índice 1) y Cámara Integrada (Índice 0)"
+              className="px-2.5 py-1 rounded-lg text-[11px] font-mono flex items-center gap-1.5 transition border bg-white/50 dark:bg-brand-900/40 text-skin-secondary hover:text-skin-primary border-brand-silver/40 dark:border-white/5 active:scale-95"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>{isSwitchingCamera ? 'Cambiando...' : currentCameraIndex === 1 ? 'Cám. USB (1)' : 'Cám. Laptop (0)'}</span>
+            </button>
+
             {/* Toggle Bounding Box */}
             <button
               onClick={() => setShowBbox(!showBbox)}
@@ -104,6 +136,18 @@ export default function VideoFeed({
               <Layers className="w-3.5 h-3.5" />
               <span>Bounding Box</span>
             </button>
+
+            {/* Manual Trigger Button */}
+            {onTrigger && (
+              <button
+                onClick={onTrigger}
+                title="Ejecutar inspección inmediata sobre el fotograma actual"
+                className="px-2.5 py-1 rounded-lg text-[11px] font-mono flex items-center gap-1.5 transition border bg-brand-umber dark:bg-brand-sand/20 text-brand-ice dark:text-brand-ice hover:opacity-90 border-brand-umber dark:border-brand-sand/40 font-medium active:scale-95 shadow-sm"
+              >
+                <Zap className="w-3.5 h-3.5 text-amber-400" />
+                <span>Inspeccionar</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -159,23 +203,6 @@ export default function VideoFeed({
                     </div>
           )}
 
-                    {/* Dynamic Technical Bounding Box Overlay */}
-                    {showBbox && lastPrediction && lastPrediction.bbox && (
-                      <div
-                        className={`absolute z-20 pointer-events-none border-2 transition-all duration-200 rounded-sm ${isDefect
-                            ? 'border-rose-500 shadow-[0_0_16px_rgba(244,63,94,0.3)]'
-                            : 'border-emerald-500 shadow-[0_0_16px_rgba(16,185,129,0.3)]'
-                          }`}
-                        style={{
-                          left: `${lastPrediction.bbox[0] * 100}%`,
-                          top: `${lastPrediction.bbox[1] * 100}%`,
-                          width: `${lastPrediction.bbox[2] * 100}%`,
-                          height: `${lastPrediction.bbox[3] * 100}%`
-                        }}
-                      >
-                        {/* Technical Class Badge */}
-                        <div
-                          className={`absolute -top-7 left-0 px-2 py-0.5 rounded text-[10px] font-mono font-bold text-white uppercase tracking-wider flex items-center gap-1.5 shadow-md ${isDefect ? 'bg-rose-600' : 'bg-emerald-600'
                     {/* Dynamic Multi-Defect Bounding Box Overlays */}
                     {showBbox &&
                       activeDetections.map((det, idx) => {
@@ -206,12 +233,6 @@ export default function VideoFeed({
                             className={`absolute z-20 pointer-events-none border-2 transition-all duration-200 rounded-sm ${borderStyle} ${
                               isHighlighted ? 'opacity-100' : 'opacity-30'
                             }`}
-                        >
-                          <span>{lastPrediction.class}</span>
-                          <span>{(lastPrediction.confidence * 100).toFixed(1)}%</span>
-                        </div>
-                      </div>
-                    )}
                             style={{
                               left: `${det.bbox[0] * 100}%`,
                               top: `${det.bbox[1] * 100}%`,
@@ -414,7 +435,6 @@ export default function VideoFeed({
                                 }`}
                             />
                             <span className="font-semibold text-skin-primary">#{item.id}</span>
-                            <span className="text-[11px] text-skin-secondary truncate max-w-[110px]">
                             <span className="text-[11px] text-skin-secondary truncate max-w-[100px]">
                               {item.defectType || (itemIsDefect ? 'Rechazo' : 'OK')}
                             </span>
