@@ -28,11 +28,11 @@ def check_torch_installed() -> bool:
 def train_edge_model(
     data_dir: str = "data/dataset",
     output_dir: str = "models/staging",
-    epochs: int = 15,
+    epochs: int = 20,
     batch_size: int = 16,
     learning_rate: float = 0.001,
-    image_size: int = 320,
-    model_version: str = "1.1.0",
+    image_size: int = 512,
+    model_version: str = "1.2.0",
 ) -> None:
     """Trains a lightweight MobileNetV3-Small classifier and exports to ONNX for the Raspberry Pi."""
     if not check_torch_installed():
@@ -47,8 +47,37 @@ def train_edge_model(
     import torch
     import torch.nn as nn
     import torch.optim as optim
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, Dataset
     from torchvision import datasets, models, transforms
+    from PIL import Image
+
+    class InMemoryCachedImageDataset(Dataset):
+        """Pre-caches high-resolution images in RAM pre-scaled to target_size to eliminate disk and JPEG decode bottlenecks."""
+
+        def __init__(self, root_dir: str | Path, target_size: int, transform=None):
+            base_ds = datasets.ImageFolder(str(root_dir))
+            self.classes = base_ds.classes
+            self.class_to_idx = base_ds.class_to_idx
+            self.transform = transform
+            self.items: List[Tuple[Any, int]] = []
+
+            logger.info(f"Pre-caching {len(base_ds)} images from '{root_dir}' at {target_size}x{target_size} into RAM...")
+            t0 = time.time()
+            for path, target in base_ds.samples:
+                with Image.open(path) as img:
+                    img_rgb = img.convert("RGB")
+                    img_resized = img_rgb.resize((target_size, target_size), Image.Resampling.BILINEAR)
+                    self.items.append((img_resized, target))
+            logger.info(f"Successfully cached {len(self.items)} images into RAM in {time.time() - t0:.2f}s.")
+
+        def __len__(self) -> int:
+            return len(self.items)
+
+        def __getitem__(self, idx: int) -> Tuple[Any, int]:
+            img, target = self.items[idx]
+            if self.transform is not None:
+                img = self.transform(img)
+            return img, target
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"Training on device: {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'Host CPU'})")
@@ -69,7 +98,6 @@ def train_edge_model(
     # 1. Industrial Data Augmentation
     # Simulates factory vibration, conveyor jitter, and illumination fluctuations
     train_transform = transforms.Compose([
-        transforms.Resize((image_size, image_size)),
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.RandomRotation(degrees=10),
         transforms.ColorJitter(brightness=0.15, contrast=0.15),
@@ -78,13 +106,12 @@ def train_edge_model(
     ])
 
     val_transform = transforms.Compose([
-        transforms.Resize((image_size, image_size)),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
 
-    train_dataset = datasets.ImageFolder(str(train_path), transform=train_transform)
-    val_dataset = datasets.ImageFolder(str(val_path), transform=val_transform)
+    train_dataset = InMemoryCachedImageDataset(train_path, target_size=image_size, transform=train_transform)
+    val_dataset = InMemoryCachedImageDataset(val_path, target_size=image_size, transform=val_transform)
 
     workers = 0 if os.name == "nt" else 2
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=workers)
@@ -240,11 +267,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train / Fine-tune Can Defect Model (Workstation/PC)")
     parser.add_argument("--data-dir", default="data/dataset", help="Dataset root directory containing train/ and val/")
     parser.add_argument("--output-dir", default="models/staging", help="Output directory for ONNX model and manifest")
-    parser.add_argument("--epochs", type=int, default=15, help="Number of training epochs")
+    parser.add_argument("--epochs", type=int, default=20, help="Number of training epochs (default: 20)")
     parser.add_argument("--batch-size", type=int, default=16, help="Batch size")
     parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
-    parser.add_argument("--size", type=int, default=320, help="Input image dimension (default: 320)")
-    parser.add_argument("--version", default="1.1.0", help="Model semantic version string")
+    parser.add_argument("--size", type=int, default=512, help="Input image dimension (default: 512)")
+    parser.add_argument("--version", default="1.2.0", help="Model semantic version string")
     args = parser.parse_args()
 
     train_edge_model(

@@ -23,6 +23,14 @@
       "version": "1.2.0",
       "checksum_sha256": "20af18d1dbac69904e0a87218914de8c9e95f956023c78767d3e04b06bc2893e",
       "status": "ACTIVE"
+    },
+    {
+      "action": "DEPLOY",
+      "timestamp": "2026-11-26T02:04:46Z",
+      "model_id": "can_defect_mobilenet_1.2.0",
+      "version": "1.2.0",
+      "checksum_sha256": "ea4e346e4698d3bc4417133d056395e94c6501e49f3e27d4dfa9ddc22fc1da9b",
+      "status": "ACTIVE"
     }
   ],
   "active_version": "1.2.0"

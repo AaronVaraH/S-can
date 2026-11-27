@@ -459,6 +459,9 @@ def _build_detection_payload(pred: Dict[str, Any]) -> Dict[str, Any]:
 # ==============================================================================
 # Camera Management & Live Video Stream
 # ==============================================================================
+import threading
+
+camera_lock = threading.Lock()
 camera_device = None
 camera_type = "uninitialized"
 camera_index = int(os.environ.get("CAMERA_INDEX", os.environ.get("CAM_INDEX", "-1")))
@@ -470,55 +473,56 @@ def get_camera_source():
     if camera_device is not None:
         return camera_device
 
-    # 1. Try Picamera2 (Official Raspberry Pi Camera Module)
-    try:
-        from edge_inspector.camera.picamera2_adapter import PiCamera2Adapter, _PICAMERA2_AVAILABLE
-        from edge_inspector.camera.base import AcquisitionConfig
-        if _PICAMERA2_AVAILABLE:
-            cfg = AcquisitionConfig(width=640, height=480, fps=30, pixel_format="RGB")
-            cam = PiCamera2Adapter(cfg)
-            if cam.connect():
-                camera_device = cam
-                camera_type = "picamera2"
-                return camera_device
-    except Exception:
-        pass
+    with camera_lock:
+        if camera_device is not None:
+            return camera_device
 
-    # 2. Try OpenCV (USB Camera / V4L2)
-    # Check explicitly configured index first, then USB webcam index (1), then integrated webcam (0), then 2
-    candidate_indices = []
-    if camera_index >= 0:
-        candidate_indices.append(camera_index)
-    for idx in [1, 0, 2]:
-        if idx not in candidate_indices:
-            candidate_indices.append(idx)
-
-    for idx in candidate_indices:
+        # 1. Try Picamera2 (Official Raspberry Pi Camera Module)
         try:
-            backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-            cap = cv2.VideoCapture(idx, backend)
-            if not cap.isOpened() and backend != cv2.CAP_ANY:
-                cap = cv2.VideoCapture(idx)
-
-            if cap.isOpened():
-                ret, test_frame = cap.read()
-                if ret and test_frame is not None:
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                    camera_device = cap
-                    camera_type = f"opencv (index {idx})"
-                    camera_index = idx
-                    print(f"[OK] Camera connected successfully on index {idx}")
+            from edge_inspector.camera.picamera2_adapter import PiCamera2Adapter, _PICAMERA2_AVAILABLE
+            from edge_inspector.camera.base import AcquisitionConfig
+            if _PICAMERA2_AVAILABLE:
+                cfg = AcquisitionConfig(width=640, height=480, fps=30, pixel_format="RGB")
+                cam = PiCamera2Adapter(cfg)
+                if cam.connect():
+                    camera_device = cam
+                    camera_type = "picamera2"
                     return camera_device
-                else:
-                    cap.release()
-            else:
-                cap.release()
         except Exception:
             pass
 
-    camera_type = "standby"
-    return None
+        # 2. Try OpenCV (USB Camera / Integrated Webcam)
+        candidate_indices = []
+        if camera_index >= 0:
+            candidate_indices.append(camera_index)
+        for idx in [1, 0, 2]:
+            if idx not in candidate_indices:
+                candidate_indices.append(idx)
+
+        # On Windows OpenCV 5.0, CAP_DSHOW must be passed directly to prevent FFMPEG conflict
+        backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+        for idx in candidate_indices:
+            try:
+                cap = cv2.VideoCapture(idx, backend)
+                if cap.isOpened():
+                    ret, test_frame = cap.read()
+                    if ret and test_frame is not None:
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                        camera_device = cap
+                        camera_type = f"opencv (index {idx})"
+                        camera_index = idx
+                        print(f"[OK] Camera connected successfully on index {idx}")
+                        return camera_device
+                    else:
+                        cap.release()
+                else:
+                    cap.release()
+            except Exception:
+                pass
+
+        camera_type = "standby"
+        return None
 
 def get_camera_frame_bytes() -> bytes:
     """Captures a frame, stores the latest raw frame for inference, and encodes to JPEG bytes."""
@@ -526,23 +530,25 @@ def get_camera_frame_bytes() -> bytes:
     cam = get_camera_source()
     frame = None
 
-    # Capture from Picamera2
-    if cam is not None and hasattr(cam, "capture_frame"):
-        try:
-            rgb, _ = cam.capture_frame()
-            if rgb is not None:
-                frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        except Exception:
-            pass
+    if cam is not None:
+        with camera_lock:
+            # Capture from Picamera2
+            if hasattr(cam, "capture_frame"):
+                try:
+                    rgb, _ = cam.capture_frame()
+                    if rgb is not None:
+                        frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                except Exception:
+                    pass
 
-    # Capture from OpenCV
-    elif cam is not None and hasattr(cam, "read"):
-        try:
-            ret, cv_frame = cam.read()
-            if ret and cv_frame is not None:
-                frame = cv_frame
-        except Exception:
-            pass
+            # Capture from OpenCV
+            elif hasattr(cam, "read"):
+                try:
+                    ret, cv_frame = cam.read()
+                    if ret and cv_frame is not None:
+                        frame = cv_frame
+                except Exception:
+                    pass
 
     if frame is not None:
         latest_raw_frame = frame
@@ -688,13 +694,14 @@ def camera_status():
 def switch_camera(index: int = 1):
     """Switch active camera to a different USB or integrated webcam index."""
     global camera_device, camera_type, camera_index
-    if camera_device is not None:
-        try:
-            camera_device.release()
-        except Exception:
-            pass
-        camera_device = None
-    camera_index = index
+    with camera_lock:
+        if camera_device is not None:
+            try:
+                camera_device.release()
+            except Exception:
+                pass
+            camera_device = None
+        camera_index = index
     cam = get_camera_source()
     connected = cam is not None and "opencv" in camera_type
     return {

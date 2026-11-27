@@ -32,7 +32,26 @@ export default function VideoFeed({
   const [triggerFlash, setTriggerFlash] = useState(false)
   const [currentCameraIndex, setCurrentCameraIndex] = useState(1)
   const [isSwitchingCamera, setIsSwitchingCamera] = useState(false)
+  const [streamKey, setStreamKey] = useState(Date.now())
   const containerRef = useRef(null)
+
+  // Sync active camera index with backend on mount
+  useEffect(() => {
+    let isMounted = true
+    if (backendUrl) {
+      fetch(`${backendUrl}/camera/status`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (isMounted && typeof d.camera_index === 'number') {
+            setCurrentCameraIndex(d.camera_index)
+          }
+        })
+        .catch(() => {})
+    }
+    return () => {
+      isMounted = false
+    }
+  }, [backendUrl])
 
   const handleSwitchCamera = async () => {
     if (!backendUrl) return
@@ -43,6 +62,8 @@ export default function VideoFeed({
       const data = await res.json()
       if (data.success) {
         setCurrentCameraIndex(nextIndex)
+        setStreamError(false)
+        setStreamKey(Date.now())
       }
     } catch (e) {
       console.error('Failed to switch camera:', e)
@@ -54,7 +75,19 @@ export default function VideoFeed({
   // Reset stream error on streamUrl or connection change
   useEffect(() => {
     setStreamError(false)
+    setStreamKey(Date.now())
   }, [streamUrl, isConnected])
+
+  // Auto-retry stream every 2.5s if it encountered a transient error while backend is connected
+  useEffect(() => {
+    if (streamError && isConnected) {
+      const timer = setTimeout(() => {
+        setStreamError(false)
+        setStreamKey(Date.now())
+      }, 2500)
+      return () => clearTimeout(timer)
+    }
+  }, [streamError, isConnected])
 
   // Trigger optical flash simulation when a real prediction arrives
   useEffect(() => {
@@ -178,7 +211,7 @@ export default function VideoFeed({
             {/* Real Live MJPEG Stream from Raspberry Pi */}
             {isConnected && !streamError ? (
               <img
-                src={streamUrl}
+                src={`${streamUrl}?t=${streamKey}`}
                 alt="Transmisión óptica en vivo"
                 onError={() => setStreamError(true)}
                 className="w-full h-full object-contain relative z-10"
@@ -197,8 +230,23 @@ export default function VideoFeed({
                         ? 'Esperando fotogramas de la cámara o trigger en el puerto de video.'
                         : 'Verifica la IP y que el backend en la Raspberry Pi esté en ejecución.'}
                     </p>
-                      <div className="mt-4 px-3 py-1.5 rounded-lg bg-brand-900/90 border border-white/10 text-[11px] font-mono text-brand-sand">
-                        Feed: {streamUrl}
+                      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          onClick={() => {
+                            setStreamError(false)
+                            setStreamKey(Date.now())
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-brand-umber dark:bg-brand-sand/20 hover:opacity-90 border border-brand-umber dark:border-brand-sand/40 text-xs font-mono text-brand-ice transition shadow-sm"
+                        >
+                          ⚡ Reconectar Stream
+                        </button>
+                        <button
+                          onClick={handleSwitchCamera}
+                          disabled={isSwitchingCamera}
+                          className="px-3 py-1.5 rounded-lg bg-brand-900/90 hover:bg-brand-800/90 border border-white/10 text-xs font-mono text-brand-sand transition"
+                        >
+                          Alternar a {currentCameraIndex === 1 ? 'Cám. Laptop (0)' : 'Cám. USB (1)'}
+                        </button>
                       </div>
                     </div>
           )}
