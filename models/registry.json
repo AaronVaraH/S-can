@@ -7,7 +7,31 @@
       "version": "1.1.0",
       "checksum_sha256": "e2760d044e1e903da4a91c5a3dbdef79bfe80a20fe9e4dc88e0b49db40bbbc8f",
       "status": "ACTIVE"
+    },
+    {
+      "action": "DEPLOY",
+      "timestamp": "2026-11-26T00:33:05Z",
+      "model_id": "can_defect_mobilenet_1.1.0",
+      "version": "1.1.0",
+      "checksum_sha256": "3174db0e3743d940fd4e6df861ae0023c3a94e8fefaf00f503cf65b87ca63c91",
+      "status": "ACTIVE"
+    },
+    {
+      "action": "DEPLOY",
+      "timestamp": "2026-11-26T01:35:51Z",
+      "model_id": "can_defect_mobilenet_1.2.0",
+      "version": "1.2.0",
+      "checksum_sha256": "20af18d1dbac69904e0a87218914de8c9e95f956023c78767d3e04b06bc2893e",
+      "status": "ACTIVE"
+    },
+    {
+      "action": "DEPLOY",
+      "timestamp": "2026-11-26T02:04:46Z",
+      "model_id": "can_defect_mobilenet_1.2.0",
+      "version": "1.2.0",
+      "checksum_sha256": "ea4e346e4698d3bc4417133d056395e94c6501e49f3e27d4dfa9ddc22fc1da9b",
+      "status": "ACTIVE"
     }
   ],
-  "active_version": "1.1.0"
+  "active_version": "1.2.0"
 }

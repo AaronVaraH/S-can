@@ -182,6 +182,13 @@ export default function App() {
     }
   }, [backendUrl, processDetection])
 
+  // Trigger manual inspection via WebSocket
+  const handleTriggerInspection = useCallback(() => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'trigger' }))
+    }
+  }, [])
+
   // Sound toggle
   const handleToggleSound = () => {
     const enabled = soundFx.toggle()
@@ -257,11 +264,13 @@ export default function App() {
         <main className="flex-1 h-[calc(100vh-3.5rem)] overflow-hidden flex flex-col p-3 sm:p-4">
           {activeTab === 'camara' && (
             <VideoFeed
+              backendUrl={backendUrl}
               streamUrl={`${backendUrl}/video_feed`}
               isConnected={connectionStatus === 'connected'}
               lastPrediction={lastPrediction}
               modelLatencyMs={piTelemetry.modelLatencyMs}
               recentDetections={recentDetections}
+              onTrigger={handleTriggerInspection}
             />
           )}
 

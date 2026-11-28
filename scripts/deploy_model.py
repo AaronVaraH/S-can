@@ -99,11 +99,28 @@ def deploy_model(
 
     # 5. Copy new artifact to active
     active_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(model_src, active_dir / "can_detector.onnx")
-    model_src_data = model_src.parent / f"{model_src.name}.data"
-    if model_src_data.exists():
-        shutil.copy2(model_src_data, active_dir / model_src_data.name)
-    shutil.copy2(manifest_src, active_dir / "manifest.json")
+    try:
+        shutil.copy2(model_src, active_dir / "can_detector.onnx")
+        model_src_data = model_src.parent / f"{model_src.name}.data"
+        if model_src_data.exists():
+            shutil.copy2(model_src_data, active_dir / model_src_data.name)
+        shutil.copy2(manifest_src, active_dir / "manifest.json")
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1224 or "1224" in str(e):
+            logger.error(
+                "\n"
+                "====================================================================\n"
+                "[FILE LOCKED] Cannot overwrite 'can_detector.onnx' because it is\n"
+                "currently running in memory inside 'python pi_backend/main.py'!\n\n"
+                "To finish deploying, please:\n"
+                "  1. Go to the terminal running 'python pi_backend/main.py' and press Ctrl+C\n"
+                "  2. Re-run this deploy command:\n"
+                f"     python scripts/deploy_model.py --model {staged_model_path} --manifest {staged_manifest_path}\n"
+                "  3. Restart 'python pi_backend/main.py'\n"
+                "===================================================================="
+            )
+            return False
+        raise e
     logger.info("Promoted new model to active production directory.")
 
     # 6. Update deployment registry
